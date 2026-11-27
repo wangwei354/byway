@@ -1,4 +1,5 @@
 name: build
+run-name: ${{ inputs.tag || github.ref_name }}${{ inputs.test && ' (test)' || '' }}
 
 on:
   push:

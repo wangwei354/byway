@@ -1,4 +1,5 @@
 name: sync
+run-name: sync ${{ inputs.product }}${{ inputs.withdraw && format(' (withdraw {0})', inputs.withdraw) || '' }}
 
 on:
   workflow_call:
