@@ -28,13 +28,13 @@ def main(tag, repo):
     product, version = m.group(1), m.group(3)
     out = {"tag": tag, "product": product, "version": version, "app_version": version[1:], "core_version": ""}
     if product == "core":
-        out.update(source="SRC_REPO_CORE", matrix=LINUX)
+        out.update(source="SRC_CORE", matrix=LINUX)
     elif product == "desktop":
         with urllib.request.urlopen(CORE_VERSION_URL.format(repo=repo), timeout=30) as response:
             out["core_version"] = response.read().decode().strip()
-        out.update(source="SRC_REPO_DESKTOP", matrix=DESKTOP)
+        out.update(source="SRC_DESKTOP", matrix=DESKTOP)
     else:
-        out.update(source=f"SRC_REPO_SERVER_TYPE{m.group(2)}", matrix=LINUX)
+        out.update(source=f"SRC_SERVER_TYPE{m.group(2)}", matrix=LINUX)
     for key, value in out.items():
         print(f"{key}={json.dumps(value) if key == 'matrix' else value}")
 
