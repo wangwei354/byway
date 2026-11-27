@@ -1,0 +1,69 @@
+"""The GitHub release operations publish.py and sync.py share, through the gh CLI."""
+
+import hashlib
+import json
+import subprocess
+import urllib.parse
+
+
+def gh(*args, data=None, binary=False):
+    result = subprocess.run(["gh", *args], input=data, capture_output=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout if binary else result.stdout.decode()
+
+
+def api(path, method="GET", body=None):
+    args = ["api", "-X", method, path]
+    data = None
+    if body is not None:
+        args += ["--input", "-"]
+        data = json.dumps(body).encode()
+    out = gh(*args, data=data)
+    return json.loads(out) if out.strip() else None
+
+
+def releases(repo):
+    """Every release, drafts included."""
+    out = gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100")
+    return [r for page in json.loads(out) for r in page]
+
+
+def assets(repo, release_id):
+    out = gh("api", "--paginate", "--slurp", f"repos/{repo}/releases/{release_id}/assets?per_page=100")
+    return {a["name"]: a for page in json.loads(out) for a in page}
+
+
+def download(repo, asset):
+    return gh("api", "-H", "Accept: application/octet-stream", f"repos/{repo}/releases/assets/{asset['id']}", binary=True)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest(repo, asset):
+    """The SHA-256 of an uploaded asset: GitHub's digest, or of its downloaded bytes."""
+    value = asset.get("digest") or ""
+    if value.startswith("sha256:"):
+        return value[len("sha256:"):]
+    return sha256(download(repo, asset))
+
+
+def upload(repo, release_id, name, data):
+    url = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={urllib.parse.quote(name)}"
+    out = gh("api", "-X", "POST", "-H", "Content-Type: application/octet-stream", url, "--input", "-", data=data)
+    return json.loads(out)
+
+
+def complete(repo, release):
+    """Whether a published release holds every file of its checksums.txt, byte for byte."""
+    files = assets(repo, release["id"])
+    if release.get("draft") or "checksums.txt" not in files:
+        return False
+    listed = {}
+    for line in download(repo, files["checksums.txt"]).decode().splitlines():
+        if line.strip():
+            value, name = line.split(maxsplit=1)
+            listed[name.lstrip("*")] = value
+    return all(name in files and digest(repo, files[name]) == value for name, value in listed.items())

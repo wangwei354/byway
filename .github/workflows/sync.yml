@@ -1,0 +1,41 @@
+name: sync
+
+on:
+  workflow_call:
+    inputs:
+      product:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      product:
+        type: choice
+        options: [core, desktop]
+      withdraw:
+        description: Desktop release tag to withdraw (leave empty to only sync)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: sync-${{ inputs.product }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          WITHDRAW: ${{ inputs.withdraw }}
+        run: |
+          if [ -n "$WITHDRAW" ]; then
+            python3 scripts/sync.py "$GITHUB_REPOSITORY" "$PRODUCT" --withdraw "$WITHDRAW"
+          else
+            python3 scripts/sync.py "$GITHUB_REPOSITORY" "$PRODUCT"
+          fi

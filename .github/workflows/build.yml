@@ -1,0 +1,145 @@
+name: build
+
+on:
+  push:
+    tags:
+      - 'core-v*'
+      - 'desktop-v*'
+      - 'server-type*-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      product: ${{ steps.plan.outputs.product }}
+      version: ${{ steps.plan.outputs.version }}
+      app_version: ${{ steps.plan.outputs.app_version }}
+      core_version: ${{ steps.plan.outputs.core_version }}
+      source: ${{ steps.plan.outputs.source }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        run: python3 scripts/plan.py "$RELEASE_TAG" "$GITHUB_REPOSITORY" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      APP_VERSION: ${{ needs.plan.outputs.app_version }}
+      CORE_VERSION: ${{ needs.plan.outputs.core_version }}
+    steps:
+      - name: Mask
+        env:
+          MASKS: ${{ secrets.MASKS }}
+        run: |
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then echo "::add-mask::$line"; fi
+          done <<<"$MASKS"
+      - uses: actions/checkout@v7
+      - name: Fetch source
+        env:
+          SRC_REPO: ${{ secrets[needs.plan.outputs.source] }}
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+        run: bash scripts/fetch_source.sh "$RUNNER_TEMP/src"
+      - name: Set up Node
+        if: needs.plan.outputs.product == 'desktop'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ runner.temp }}/src/ci/node-version
+      - name: Build
+        env:
+          OUT: ${{ runner.temp }}/out
+          LOGS: ${{ runner.temp }}/logs
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+        run: bash "$RUNNER_TEMP/src/ci/build.sh" "${{ matrix.target }}"
+      - name: Check public content
+        env:
+          MASKS: ${{ secrets.MASKS }}
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" scripts/scan_public.py "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.plan.outputs.product }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      APP_VERSION: ${{ needs.plan.outputs.app_version }}
+    steps:
+      - name: Mask
+        env:
+          MASKS: ${{ secrets.MASKS }}
+        run: |
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then echo "::add-mask::$line"; fi
+          done <<<"$MASKS"
+      - uses: actions/checkout@v7
+      - name: Fetch source
+        env:
+          SRC_REPO: ${{ secrets[needs.plan.outputs.source] }}
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+        run: bash scripts/fetch_source.sh "$RUNNER_TEMP/src"
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/artifacts
+          merge-multiple: true
+      - name: Prepare
+        env:
+          BYWAY_REPO: ${{ github.repository }}
+          LOGS: ${{ runner.temp }}/logs
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          TEST_RELEASE: ${{ vars.TEST_RELEASE }}
+        run: |
+          SOURCE_SHA="$(cat "$RUNNER_TEMP/src.sha")" bash "$RUNNER_TEMP/src/ci/prepare-release.sh" \
+            "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/release"
+      - name: Check public content
+        env:
+          MASKS: ${{ secrets.MASKS }}
+        run: python3 scripts/scan_public.py "$RUNNER_TEMP/release"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publish.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RUNNER_TEMP/release"
+
+  sync:
+    needs: [plan, release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sync.yml
+    with:
+      product: ${{ needs.plan.outputs.product }}
