@@ -1,9 +1,9 @@
 """Works out what a release tag builds, as GitHub Actions step outputs.
 
-usage: plan.py <tag> <repo>
+usage: plan.py <tag> <repo> <test>
 
 Tags are core-v<version>, desktop-v<version> and server-type<N>-v<version>, where the version
-is <yy>.<mdd>.<n>.
+is <yy>.<mdd>.<n>. <test> is true for a test release, which only the desktop app has.
 """
 
 import json
@@ -21,11 +21,13 @@ DESKTOP = [
 CORE_VERSION_URL = "https://github.com/{repo}/releases/download/core-latest/version.txt"
 
 
-def main(tag, repo):
+def main(tag, repo, test):
     m = re.fullmatch(r"(core|desktop|server-type([1-9][0-9]*))-(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))", tag)
     if not m:
         sys.exit(f"{tag} is not a release tag")
     product, version = m.group(1), m.group(3)
+    if test == "true" and product != "desktop":
+        sys.exit(f"{tag}: only the desktop app has test releases")
     out = {"tag": tag, "product": product, "version": version, "app_version": version[1:], "core_version": ""}
     if product == "core":
         out.update(source="SRC_CORE", matrix=LINUX)
@@ -40,6 +42,6 @@ def main(tag, repo):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: plan.py <tag> <repo>")
+    if len(sys.argv) != 4:
+        sys.exit("usage: plan.py <tag> <repo> <test>")
     main(*sys.argv[1:])

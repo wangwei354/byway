@@ -5,7 +5,8 @@ usage: publish.py <repo> <tag> <release dir>
 The directory holds assets/, notes.md and release.json ({"title", "prerelease"}). The release is
 built as a draft, which is not public: checksums.txt is added, every asset is uploaded and
 checked against it, and only then is the draft published. A draft left by a failed run is
-replaced. A published release is never changed; publishing its tag again only checks it.
+replaced, but only by a run of the same kind (test or not). A published release is never
+changed; publishing its tag again only checks it.
 """
 
 import json
@@ -31,6 +32,9 @@ def main(repo, tag, directory):
                 print(f"{tag} is already published")
                 return
             sys.exit(f"{tag} is published but incomplete; publish a new version instead")
+        if release["prerelease"] != bool(meta["prerelease"]):
+            kind = "a test release" if release["prerelease"] else "a final release"
+            sys.exit(f"{tag} has an unpublished draft of {kind}; rerun it the same way or delete the draft first")
         api(f"repos/{repo}/releases/{release['id']}", "DELETE")
         print(f"removed the unpublished draft of {tag}")
 

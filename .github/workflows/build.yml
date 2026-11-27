@@ -11,6 +11,10 @@ on:
       tag:
         description: Release tag to build
         required: true
+      test:
+        description: Publish as a test release (desktop only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,6 +25,7 @@ concurrency:
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  TEST_RELEASE: ${{ inputs.test && 'true' || 'false' }}
 
 jobs:
   plan:
@@ -35,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: plan
-        run: python3 scripts/plan.py "$RELEASE_TAG" "$GITHUB_REPOSITORY" >>"$GITHUB_OUTPUT"
+        run: python3 scripts/plan.py "$RELEASE_TAG" "$GITHUB_REPOSITORY" "$TEST_RELEASE" >>"$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -123,7 +128,6 @@ jobs:
           LOGS: ${{ runner.temp }}/logs
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-          TEST_RELEASE: ${{ vars.TEST_RELEASE }}
         run: |
           SOURCE_SHA="$(cat "$RUNNER_TEMP/src.sha")" bash "$RUNNER_TEMP/src/ci/prepare-release.sh" \
             "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/release"
