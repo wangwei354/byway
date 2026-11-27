@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 import urllib.parse
 
 
@@ -51,8 +53,13 @@ def digest(repo, asset):
 
 
 def upload(repo, release_id, name, data):
+    # the upload endpoint needs a Content-Length, which gh only sends for a file
     url = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={urllib.parse.quote(name)}"
-    out = gh("api", "-X", "POST", "-H", "Content-Type: application/octet-stream", url, "--input", "-", data=data)
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "asset")
+        with open(path, "wb") as file:
+            file.write(data)
+        out = gh("api", "-X", "POST", "-H", "Content-Type: application/octet-stream", url, "--input", path)
     return json.loads(out)
 
 
