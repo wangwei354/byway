@@ -6,13 +6,16 @@ Each fixed release follows from the version releases alone, never from what it c
 holds, so running this again repairs a channel left half-written, and runs that overlap end the
 same. Only complete releases count (see releases.complete). A desktop release is a final
 release, a test release (a pre-release whose update.json is marked fork.test) or a withdrawn
-one (a pre-release without that mark), which no channel points at.
+one (a pre-release without that mark), which no channel points at. An Android release is a
+final release or a withdrawn one (a pre-release).
 
   core-latest      version.txt: the newest core version
   desktop-updater  update.json: that of the newest final or test desktop release
                    version.txt, byway-desktop-install-linux.sh: those of the newest final one
+  android-updater  version.txt: the newest final Android version, without the v; removed when
+                   there is none, as after withdrawing the only one
 
-Withdrawing marks a final desktop release as a pre-release, then syncs.
+Withdrawing marks a final desktop or Android release as a pre-release, then syncs.
 """
 
 import json
@@ -26,7 +29,9 @@ INSTALLER = "byway-desktop-install-linux.sh"
 CHANNELS = {
     "core-latest": ("core", "Newest version of byway-core."),
     "desktop-updater": ("desktop", "Update feed of byway-desktop."),
+    "android-updater": ("android", "Update feed of byway-android."),
 }
+APPS = ("desktop", "android")
 
 
 def versions(repo, all_releases, product):
@@ -120,10 +125,30 @@ def sync_desktop(repo, all_releases):
     write(repo, target, INSTALLER, download(repo, files[INSTALLER]))
 
 
-def withdraw(repo, all_releases, tag):
+def sync_android(repo, all_releases):
+    for version, release in versions(repo, all_releases, "android"):
+        if release["prerelease"]:
+            continue
+        if not complete(repo, release):
+            print(f"{release['tag_name']} is incomplete, skipped")
+            continue
+        text = release["tag_name"][len("android-v"):] + "\n"
+        write(repo, channel(repo, all_releases, "android-updater"), "version.txt", text.encode())
+        return
+    print("no complete final Android release")
+    target = next((r for r in all_releases if r["tag_name"] == "android-updater"), None)
+    if target is not None:
+        files = assets(repo, target["id"])
+        for name in ("version.txt", "version.txt.next"):
+            if name in files:
+                api(f"repos/{repo}/releases/assets/{files[name]['id']}", "DELETE")
+                print(f"android-updater/{name} removed")
+
+
+def withdraw(repo, all_releases, product, tag):
     release = next((r for r in all_releases if r["tag_name"] == tag), None)
-    if release is None or not re.fullmatch(f"desktop-{VERSION}", tag) or release["draft"]:
-        sys.exit(f"{tag} is not a published desktop release")
+    if release is None or not re.fullmatch(f"{product}-{VERSION}", tag) or release["draft"]:
+        sys.exit(f"{tag} is not a published {product} release")
     if release["prerelease"]:
         sys.exit(f"{tag} is a test or withdrawn release; only a final release is withdrawn")
     api(f"repos/{repo}/releases/{release['id']}", "PATCH", {"prerelease": True})
@@ -133,14 +158,16 @@ def withdraw(repo, all_releases, tag):
 def main(repo, product, *rest):
     all_releases = releases(repo)
     if rest:
-        if rest[0] != "--withdraw" or len(rest) != 2 or product != "desktop":
+        if rest[0] != "--withdraw" or len(rest) != 2 or product not in APPS:
             sys.exit(__doc__)
-        withdraw(repo, all_releases, rest[1])
+        withdraw(repo, all_releases, product, rest[1])
         all_releases = releases(repo)
     if product == "core":
         sync_core(repo, all_releases)
     elif product == "desktop":
         sync_desktop(repo, all_releases)
+    elif product == "android":
+        sync_android(repo, all_releases)
     elif re.fullmatch(r"server-type[1-9][0-9]*", product):
         print(f"{product} has no fixed releases")
     else:

@@ -11,9 +11,9 @@ on:
     inputs:
       product:
         type: choice
-        options: [core, desktop]
+        options: [core, desktop, android]
       withdraw:
-        description: Desktop release tag to withdraw (leave empty to only sync)
+        description: Desktop or Android release tag to withdraw (leave empty to only sync)
         required: false
 
 permissions:

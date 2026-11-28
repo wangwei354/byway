@@ -6,6 +6,7 @@ on:
     tags:
       - 'core-v*'
       - 'desktop-v*'
+      - 'android-v*'
       - 'server-type*-v*'
   workflow_dispatch:
     inputs:
@@ -71,6 +72,13 @@ jobs:
           SRC_REPO: ${{ secrets[needs.plan.outputs.source] }}
           SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
         run: bash scripts/fetch_source.sh "$RUNNER_TEMP/src"
+      - name: Fetch core source
+        if: needs.plan.outputs.product == 'android'
+        env:
+          SRC_REPO: ${{ secrets.SRC_CORE }}
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+          ALSO_TAG: core-${{ needs.plan.outputs.core_version }}
+        run: bash scripts/fetch_source.sh "$RUNNER_TEMP/src2"
       - name: Set up Node
         if: needs.plan.outputs.product == 'desktop'
         uses: actions/setup-node@v7
@@ -80,9 +88,14 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/out
           LOGS: ${{ runner.temp }}/logs
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+          SIGNING_KEY: ${{ needs.plan.outputs.product != 'android' && secrets.SIGNING_KEY || '' }}
+          SIGNING_KEY_PASSWORD: ${{ needs.plan.outputs.product != 'android' && secrets.SIGNING_KEY_PASSWORD || '' }}
+          SRC_TOKEN: ${{ needs.plan.outputs.product != 'android' && secrets.SRC_TOKEN || '' }}
+          CORE_SRC: ${{ runner.temp }}/src2
+          APK_KEYSTORE: ${{ needs.plan.outputs.product == 'android' && secrets.APK_KEYSTORE || '' }}
+          APK_KEYSTORE_PASSWORD: ${{ needs.plan.outputs.product == 'android' && secrets.APK_KEYSTORE_PASSWORD || '' }}
+          APK_KEY_ALIAS: ${{ needs.plan.outputs.product == 'android' && secrets.APK_KEY_ALIAS || '' }}
+          APK_KEY_PASSWORD: ${{ needs.plan.outputs.product == 'android' && secrets.APK_KEY_PASSWORD || '' }}
         run: bash "$RUNNER_TEMP/src/ci/build.sh" "${{ matrix.target }}"
       - name: Check public content
         env:
@@ -127,8 +140,8 @@ jobs:
         env:
           BYWAY_REPO: ${{ github.repository }}
           LOGS: ${{ runner.temp }}/logs
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_KEY: ${{ needs.plan.outputs.product != 'android' && secrets.SIGNING_KEY || '' }}
+          SIGNING_KEY_PASSWORD: ${{ needs.plan.outputs.product != 'android' && secrets.SIGNING_KEY_PASSWORD || '' }}
         run: |
           SOURCE_SHA="$(cat "$RUNNER_TEMP/src.sha")" bash "$RUNNER_TEMP/src/ci/prepare-release.sh" \
             "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/release"
