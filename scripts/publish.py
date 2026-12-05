@@ -7,10 +7,15 @@ built as a draft, which is not public: checksums.txt is added, every asset is up
 checked against it, and only then is the draft published. A draft left by a failed run is
 replaced, but only by a run of the same kind (test or not). A published release is never
 changed; publishing its tag again only checks it.
+
+A server is for the owner's own machines, not for anyone else: its release stays a draft,
+which only the owner sees and downloads, and its tag is removed, so nothing of it is public.
+Publishing the tag again rebuilds the draft.
 """
 
 import json
 import os
+import re
 import sys
 
 from releases import api, assets, complete, releases, sha256, upload
@@ -69,6 +74,10 @@ def main(repo, tag, directory):
         value = asset.get("digest") or ""
         if value and value != f"sha256:{sha256(data)}":
             sys.exit(f"{name} does not match what was uploaded")
+    if re.fullmatch(r"server-type[1-9][0-9]*-v.+", tag):
+        api(f"repos/{repo}/git/refs/tags/{tag}", "DELETE")
+        print(f"kept {tag} as a draft with {len(files)} files, and removed its tag")
+        return
     api(f"repos/{repo}/releases/{draft['id']}", "PATCH", {"draft": False, "make_latest": "false"})
     published = api(f"repos/{repo}/releases/{draft['id']}")
     if not complete(repo, published):
