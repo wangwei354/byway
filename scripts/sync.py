@@ -168,8 +168,6 @@ def main(repo, product, *rest):
         sync_desktop(repo, all_releases)
     elif product == "android":
         sync_android(repo, all_releases)
-    elif re.fullmatch(r"server-type[1-9][0-9]*", product):
-        print(f"{product} has no fixed releases")
     else:
         sys.exit(f"unknown product {product}")
 

@@ -2,10 +2,10 @@
 
 usage: plan.py <tag> <repo> <test>
 
-Tags are core-v<version>, desktop-v<version>, android-v<version> and server-type<N>-v<version>,
-where the version is <yy>.<mdd>.<n>. <test> is true for a test release, which only the desktop
-app has. The apps build with the core core-latest names; the Android app also builds from the
-source of the core, at its own tag.
+Tags are core-v<version>, desktop-v<version> and android-v<version>, where the version is
+<yy>.<mdd>.<n>. <test> is true for a test release, which only the desktop app has. The apps
+build with the core core-latest names; the Android app also builds from the source of the core,
+at its own tag.
 """
 
 import json
@@ -25,24 +25,22 @@ CORE_VERSION_URL = "https://github.com/{repo}/releases/download/core-latest/vers
 
 
 def main(tag, repo, test):
-    m = re.fullmatch(r"(core|desktop|android|server-type([1-9][0-9]*))-(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))", tag)
+    m = re.fullmatch(r"(core|desktop|android)-(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))", tag)
     if not m:
         sys.exit(f"{tag} is not a release tag")
-    product, version = m.group(1), m.group(3)
+    product, version = m.group(1), m.group(2)
     if test == "true" and product != "desktop":
         sys.exit(f"{tag}: only the desktop app has test releases")
     out = {"tag": tag, "product": product, "version": version, "app_version": version[1:], "core_version": ""}
     if product == "core":
         out.update(source="SRC_CORE", matrix=LINUX)
-    elif product in ("desktop", "android"):
+    else:
         with urllib.request.urlopen(CORE_VERSION_URL.format(repo=repo), timeout=30) as response:
             out["core_version"] = response.read().decode().strip()
         if product == "desktop":
             out.update(source="SRC_DESKTOP", matrix=DESKTOP)
         else:
             out.update(source="SRC_ANDROID", matrix=ANDROID)
-    else:
-        out.update(source=f"SRC_SERVER_TYPE{m.group(2)}", matrix=LINUX)
     for key, value in out.items():
         print(f"{key}={json.dumps(value) if key == 'matrix' else value}")
 

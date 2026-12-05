@@ -7,7 +7,6 @@ on:
       - 'core-v*'
       - 'desktop-v*'
       - 'android-v*'
-      - 'server-type*-v*'
   workflow_dispatch:
     inputs:
       tag:
