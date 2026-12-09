@@ -1,6 +1,8 @@
 """Points the fixed releases of a product at its newest eligible version, or withdraws one.
 
 usage: sync.py <repo> <product> [--withdraw <tag>]
+       sync.py <repo> android --check-series <tag> <feed_file>
+       sync.py <repo> android --protected-releases
 
 Each fixed release follows from the version releases alone, never from what it currently
 holds, so running this again repairs a channel left half-written, and runs that overlap end the
@@ -12,10 +14,13 @@ final release or a withdrawn one (a pre-release).
   core-latest      version.txt: the newest core version
   desktop-updater  update.json: that of the newest final or test desktop release
                    version.txt, byway-desktop-install-linux.sh: those of the newest final one
-  android-updater  version.txt: the newest final Android version, without the v; removed when
-                   there is none, as after withdrawing the only one
+  android-updater  per-series version feed files (see ANDROID_SERIES): each active series gets
+                   the newest complete final Android version in its half-open version interval,
+                   or has its feed file removed when none exists; retired series always have
+                   their feed file removed.
 
-Withdrawing marks a final desktop or Android release as a pre-release, then syncs.
+Withdrawing marks a final desktop or Android release as a pre-release (idempotently if already
+withdrawn), then syncs.
 """
 
 import json
@@ -33,14 +38,56 @@ CHANNELS = {
 }
 APPS = ("desktop", "android")
 
+# Ordered Android installation series: (feed_file, min_version, active).
+# Each entry owns [min_version, next_min_version). Retiring an older series sets active=False
+# while preserving its version boundary so historic tags never reclassify into a later series.
+ANDROID_SERIES = (
+    ("version.txt", (0, 0, 0), False),
+    ("version-s2.txt", (26, 1126, 15), True),
+)
+
+
+def parse_version_tag(product, tag):
+    m = re.fullmatch(f"{product}-{VERSION}", tag)
+    if not m:
+        return None
+    return tuple(int(part) for part in m.groups())
+
+
+def android_series_bounds(series=ANDROID_SERIES):
+    """Yields (feed_file, lower, upper, active) tuples with half-open bounds [lower, upper)."""
+    for idx, (feed_file, lower, active) in enumerate(series):
+        upper = series[idx + 1][1] if idx + 1 < len(series) else None
+        yield feed_file, lower, upper, active
+
+
+def android_series_for(version, series=ANDROID_SERIES):
+    """Returns (feed_file, active) for the unique interval containing version."""
+    for feed_file, lower, upper, active in android_series_bounds(series):
+        if version >= lower and (upper is None or version < upper):
+            return feed_file, active
+    raise ValueError(f"version {version} does not fall into any Android series")
+
+
+def check_android_series(tag, expected_feed, series=ANDROID_SERIES):
+    version = parse_version_tag("android", tag)
+    if version is None:
+        sys.exit(f"{tag} is not an android release tag")
+    actual_feed, active = android_series_for(version, series)
+    if not active:
+        sys.exit(f"{tag} belongs to retired series {actual_feed}")
+    if actual_feed != expected_feed:
+        sys.exit(f"{tag} maps to {actual_feed}, expected {expected_feed}")
+    print(f"{tag} -> {actual_feed} (active)")
+
 
 def versions(repo, all_releases, product):
     """(version, release) of the published releases of a product, newest first."""
     found = []
     for release in all_releases:
-        m = re.fullmatch(f"{product}-{VERSION}", release["tag_name"])
-        if m and not release["draft"]:
-            found.append((tuple(int(part) for part in m.groups()), release))
+        parsed = parse_version_tag(product, release["tag_name"])
+        if parsed is not None and not release["draft"]:
+            found.append((parsed, release))
     return sorted(found, key=lambda item: item[0], reverse=True)
 
 
@@ -49,11 +96,13 @@ def channel(repo, all_releases, tag):
         if release["tag_name"] == tag:
             return release
     _, description = CHANNELS[tag]
-    return api(
+    created = api(
         f"repos/{repo}/releases",
         "POST",
         {"tag_name": tag, "name": tag, "body": description, "prerelease": True, "make_latest": "false"},
     )
+    all_releases.append(created)
+    return created
 
 
 def write(repo, release, name, data):
@@ -75,6 +124,16 @@ def write(repo, release, name, data):
     if written is None or digest(repo, written) != sha256(data):
         sys.exit(f"{release['tag_name']}/{name} did not read back as written")
     print(f"{release['tag_name']}/{name} updated")
+
+
+def remove_asset_if_present(repo, target, base_name):
+    if target is None:
+        return
+    files = assets(repo, target["id"])
+    for name in (base_name, f"{base_name}.next"):
+        if name in files:
+            api(f"repos/{repo}/releases/assets/{files[name]['id']}", "DELETE")
+            print(f"{target['tag_name']}/{name} removed")
 
 
 def desktop_state(repo, release, files):
@@ -125,37 +184,83 @@ def sync_desktop(repo, all_releases):
     write(repo, target, INSTALLER, download(repo, files[INSTALLER]))
 
 
-def sync_android(repo, all_releases):
-    for version, release in versions(repo, all_releases, "android"):
-        if release["prerelease"]:
-            continue
-        if not complete(repo, release):
-            print(f"{release['tag_name']} is incomplete, skipped")
-            continue
-        text = release["tag_name"][len("android-v"):] + "\n"
-        write(repo, channel(repo, all_releases, "android-updater"), "version.txt", text.encode())
-        return
-    print("no complete final Android release")
+def sync_android(repo, all_releases, series=ANDROID_SERIES):
+    android_versions = versions(repo, all_releases, "android")
     target = next((r for r in all_releases if r["tag_name"] == "android-updater"), None)
-    if target is not None:
-        files = assets(repo, target["id"])
-        for name in ("version.txt", "version.txt.next"):
-            if name in files:
-                api(f"repos/{repo}/releases/assets/{files[name]['id']}", "DELETE")
-                print(f"android-updater/{name} removed")
+
+    for feed_file, lower, upper, active in android_series_bounds(series):
+        if not active:
+            remove_asset_if_present(repo, target, feed_file)
+            continue
+
+        chosen = None
+        for version, release in android_versions:
+            if version < lower or (upper is not None and version >= upper):
+                continue
+            if release["prerelease"]:
+                continue
+            if not complete(repo, release):
+                print(f"{release['tag_name']} is incomplete, skipped")
+                continue
+            chosen = release
+            break
+
+        if chosen is not None:
+            if target is None:
+                target = channel(repo, all_releases, "android-updater")
+            text = chosen["tag_name"][len("android-v"):] + "\n"
+            write(repo, target, feed_file, text.encode())
+        else:
+            print(f"no complete final Android release for {feed_file}")
+            remove_asset_if_present(repo, target, feed_file)
+
+
+def protected_android_releases(repo, all_releases, series=ANDROID_SERIES):
+    """Returns tags currently referenced by active online android-updater feed files."""
+    target = next((r for r in all_releases if r["tag_name"] == "android-updater"), None)
+    if target is None:
+        return []
+    files = assets(repo, target["id"])
+    protected = []
+    for feed_file, _, _, active in android_series_bounds(series):
+        if not active or feed_file not in files:
+            continue
+        ver = download(repo, files[feed_file]).decode("utf-8", errors="replace").strip()
+        if ver:
+            tag = f"android-v{ver}"
+            if tag not in protected:
+                protected.append(tag)
+    return protected
 
 
 def withdraw(repo, all_releases, product, tag):
     release = next((r for r in all_releases if r["tag_name"] == tag), None)
-    if release is None or not re.fullmatch(f"{product}-{VERSION}", tag) or release["draft"]:
+    if release is None or parse_version_tag(product, tag) is None or release["draft"]:
         sys.exit(f"{tag} is not a published {product} release")
     if release["prerelease"]:
-        sys.exit(f"{tag} is a test or withdrawn release; only a final release is withdrawn")
+        if product == "desktop":
+            files = assets(repo, release["id"])
+            if desktop_state(repo, release, files) == "test":
+                sys.exit(f"{tag} is a test release; only a final release is withdrawn")
+        print(f"{tag} is already withdrawn")
+        return
     api(f"repos/{repo}/releases/{release['id']}", "PATCH", {"prerelease": True})
     print(f"{tag} withdrawn")
 
 
 def main(repo, product, *rest):
+    if rest and rest[0] == "--check-series":
+        if product != "android" or len(rest) != 3:
+            sys.exit(__doc__)
+        check_android_series(rest[1], rest[2])
+        return
+    if rest and rest[0] == "--protected-releases":
+        if product != "android" or len(rest) != 1:
+            sys.exit(__doc__)
+        for tag in protected_android_releases(repo, releases(repo)):
+            print(tag)
+        return
+
     all_releases = releases(repo)
     if rest:
         if rest[0] != "--withdraw" or len(rest) != 2 or product not in APPS:

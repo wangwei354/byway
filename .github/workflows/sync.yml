@@ -29,6 +29,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main
       - name: Sync
         env:
           GH_TOKEN: ${{ github.token }}

@@ -148,6 +148,13 @@ jobs:
         env:
           MASKS: ${{ secrets.MASKS }}
         run: python3 scripts/scan_public.py "$RUNNER_TEMP/release"
+      - name: Check Android series
+        if: needs.plan.outputs.product == 'android'
+        run: |
+          if [ -f "$RUNNER_TEMP/src/ci/identity.env" ]; then
+            feed="$(sed -n 's/^UPDATER_FEED_FILE=//p' "$RUNNER_TEMP/src/ci/identity.env" | tr -d "\"'")"
+            python3 scripts/sync.py "$GITHUB_REPOSITORY" android --check-series "$RELEASE_TAG" "$feed"
+          fi
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
