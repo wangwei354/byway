@@ -1,6 +1,7 @@
 """Points the fixed releases of a product at its newest eligible version, or withdraws one.
 
 usage: sync.py <repo> <product> [--withdraw <tag>]
+       sync.py <repo> core --latest-core-baseline
        sync.py <repo> android --check-series <tag> <feed_file>
        sync.py <repo> android --protected-releases
 
@@ -11,7 +12,7 @@ release, a test release (a pre-release whose update.json is marked fork.test) or
 one (a pre-release without that mark), which no channel points at. An Android release is a
 final release or a withdrawn one (a pre-release).
 
-  core-latest      version.txt: the newest core version
+  core-latest      version.txt: the newest complete core version
   desktop-updater  update.json: that of the newest final or test desktop release
                    version.txt, byway-desktop-install-linux.sh: those of the newest final one
   android-updater  per-series version feed files (see ANDROID_SERIES): each active series gets
@@ -27,7 +28,17 @@ import json
 import re
 import sys
 
-from releases import api, assets, complete, download, digest, releases, sha256, upload
+from releases import (
+    DEBRAND_FIRST_VERSION,
+    api,
+    assets,
+    complete,
+    digest,
+    download,
+    releases,
+    sha256,
+    upload,
+)
 
 VERSION = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 INSTALLER = "byway-desktop-install-linux.sh"
@@ -37,6 +48,12 @@ CHANNELS = {
     "android-updater": ("android", "Update feed of byway-android."),
 }
 APPS = ("desktop", "android")
+
+# Reserved for Stage 2 CVR rename: mirrors ANDROID_SERIES if a new core-latest feed file
+# (e.g. version-s2.txt) is introduced alongside version.txt.
+CORE_SERIES = (
+    ("version.txt", (0, 0, 0), True),
+)
 
 # Ordered Android installation series: (feed_file, min_version, active).
 # Each entry owns [min_version, next_min_version). Retiring an older series sets active=False
@@ -89,6 +106,18 @@ def versions(repo, all_releases, product):
         if parsed is not None and not release["draft"]:
             found.append((parsed, release))
     return sorted(found, key=lambda item: item[0], reverse=True)
+
+
+def latest_core_baseline(repo, all_releases, min_version=DEBRAND_FIRST_VERSION):
+    """Returns the highest complete core-v* tag >= min_version, or None if none exists."""
+    for version, release in versions(repo, all_releases, "core"):
+        if version < min_version:
+            continue
+        if release.get("prerelease"):
+            continue
+        if complete(repo, release):
+            return release["tag_name"]
+    return None
 
 
 def channel(repo, all_releases, tag):
@@ -147,11 +176,23 @@ def desktop_state(repo, release, files):
 
 def sync_core(repo, all_releases):
     for version, release in versions(repo, all_releases, "core"):
+        if release.get("prerelease"):
+            continue
         if complete(repo, release):
             text = release["tag_name"][len("core-"):] + "\n"
             write(repo, channel(repo, all_releases, "core-latest"), "version.txt", text.encode())
             return
         print(f"{release['tag_name']} is incomplete, skipped")
+
+    # Distinguish initial bootstrap (no existing channel file) from a broken/stale channel pointer.
+    target = next((r for r in all_releases if r["tag_name"] == "core-latest"), None)
+    if target is not None:
+        target_files = assets(repo, target["id"])
+        if "version.txt" in target_files:
+            existing = download(repo, target_files["version.txt"]).decode("utf-8", errors="replace").strip()
+            sys.exit(
+                f"core-latest/version.txt currently points to {existing!r}, but no complete core release exists"
+            )
     print("no complete core release")
 
 
@@ -249,6 +290,13 @@ def withdraw(repo, all_releases, product, tag):
 
 
 def main(repo, product, *rest):
+    if rest and rest[0] == "--latest-core-baseline":
+        if product != "core" or len(rest) != 1:
+            sys.exit(__doc__)
+        baseline = latest_core_baseline(repo, releases(repo))
+        if baseline:
+            print(baseline)
+        return
     if rest and rest[0] == "--check-series":
         if product != "android" or len(rest) != 3:
             sys.exit(__doc__)

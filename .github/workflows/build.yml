@@ -43,8 +43,70 @@ jobs:
       - id: plan
         run: python3 scripts/plan.py "$RELEASE_TAG" "$GITHUB_REPOSITORY" "$TEST_RELEASE" >>"$GITHUB_OUTPUT"
 
+  # Single-job core build, gate, prepare, and publish: zero cross-job public artifact transfer.
+  core-release:
+    needs: plan
+    if: needs.plan.outputs.product == 'core'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      APP_VERSION: ${{ needs.plan.outputs.app_version }}
+    steps:
+      - name: Mask
+        env:
+          MASKS: ${{ secrets.MASKS }}
+        run: |
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then echo "::add-mask::$line"; fi
+          done <<<"$MASKS"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Resolve baseline and check ci/ sensitivity gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC_REPO: ${{ secrets.SRC_CORE }}
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+        run: python3 scripts/core_gate.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RUNNER_TEMP/src"
+      - name: Build and verify all 5 platforms
+        env:
+          CORE_BUILD_PROTOCOL: "2"
+          OUT: ${{ runner.temp }}/out
+          LOGS: ${{ runner.temp }}/logs
+          CI_WORK_ROOT: ${{ runner.temp }}/core-work
+        run: |
+          chmod -R a-w "$GITHUB_WORKSPACE"
+          bash "$RUNNER_TEMP/src/ci/build.sh" all
+      - name: Prepare 14 assets and freeze verified-assets.sha256
+        env:
+          BYWAY_REPO: ${{ github.repository }}
+          CORE_RELEASE_PROTOCOL: "2"
+          LOGS: ${{ runner.temp }}/logs
+          CI_WORK_ROOT: ${{ runner.temp }}/core-prep
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          SOURCE_SHA="$(cat "$RUNNER_TEMP/src.sha")" bash "$RUNNER_TEMP/src/ci/prepare-release.sh" \
+            "$RUNNER_TEMP/out" "$RUNNER_TEMP/release"
+      - name: Check public content
+        env:
+          MASKS: ${{ secrets.MASKS }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B scripts/scan_public.py "$RUNNER_TEMP/release"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MASKS: ${{ secrets.MASKS }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -B scripts/publish.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RUNNER_TEMP/release" \
+            --expected-manifest "$RUNNER_TEMP/release/verified-assets.sha256"
+
   build:
     needs: plan
+    if: needs.plan.outputs.product != 'core'
     strategy:
       fail-fast: false
       matrix:
@@ -111,6 +173,7 @@ jobs:
 
   release:
     needs: [plan, build]
+    if: needs.plan.outputs.product != 'core'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -161,7 +224,12 @@ jobs:
         run: python3 scripts/publish.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RUNNER_TEMP/release"
 
   sync:
-    needs: [plan, release]
+    needs: [plan, core-release, release]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      ((needs.plan.outputs.product == 'core' && needs.core-release.result == 'success') ||
+       (needs.plan.outputs.product != 'core' && needs.release.result == 'success'))
     permissions:
       contents: write
     uses: ./.github/workflows/sync.yml
