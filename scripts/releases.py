@@ -117,7 +117,7 @@ def validate_desktop_update_json(tag, raw_bytes, series=DESKTOP_SERIES):
     parsed = parse_desktop_tag(tag)
     if parsed is None:
         return False, f"{tag} is not a desktop release tag"
-    _, version_tuple = parsed
+    version_str, version_tuple = parsed
     series_id, _, expected_format, _, _, _ = desktop_series_for(version_tuple, series)
     try:
         doc = json.loads(raw_bytes.decode("utf-8"))
@@ -125,6 +125,9 @@ def validate_desktop_update_json(tag, raw_bytes, series=DESKTOP_SERIES):
         return False, f"{tag}: update.json is not valid JSON: {exc}"
     if not isinstance(doc, dict):
         return False, f"{tag}: update.json root must be an object"
+    raw_version = doc.get("version")
+    if not isinstance(raw_version, str) or raw_version.strip().lstrip("v") != version_str:
+        return False, f"{tag}: update.json version={raw_version!r} does not match tag version {version_str!r}"
     fork = doc.get("fork")
     if not isinstance(fork, dict):
         return False, f"{tag}: update.json missing fork object (series {series_id} requires format {expected_format})"

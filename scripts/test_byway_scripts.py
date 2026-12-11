@@ -986,6 +986,81 @@ class TestStage2SeriesPipeline(unittest.TestCase):
         self.assertNotIn("byway-desktop-install-linux.sh", files)
         self.assertEqual(get_protected(series=retired_s1), ["desktop-v26.1103.11"])
 
+    def test_protected_releases_handles_interrupted_rename_and_unmappable_version(self) -> None:
+        gh = FakeGitHub()
+        gh.add_release("desktop-v26.1103.11", files=self._make_desktop_files("26.1103.11", 2))
+        gh.add_release("desktop-v26.1103.12", files=self._make_desktop_files("26.1103.12", 2))
+        gh.add_release("desktop-v26.1103.13", prerelease=True, files=self._make_desktop_files("26.1103.13", 2, test=True))
+        gh.add_release("desktop-v26.1103.14", prerelease=True, files=self._make_desktop_files("26.1103.14", 2, test=True))
+        ch = gh.add_release(
+            "desktop-updater",
+            prerelease=True,
+            files={
+                "update-s2.json.next": self._make_desktop_files("26.1103.14", 2, test=True)["update.json"],
+            },
+        )
+        with (
+            mock.patch.object(releases, "assets", side_effect=gh.list_assets),
+            mock.patch.object(releases, "download", side_effect=gh.download),
+            mock.patch.object(sync, "assets", side_effect=gh.list_assets),
+            mock.patch.object(sync, "download", side_effect=gh.download),
+        ):
+            # Only .next exists (interrupted rename) -> must exit non-zero
+            with self.assertRaises(SystemExit):
+                sync.protected_desktop_releases("o/r", gh.list_releases("o/r"))
+
+            # Both live (.13) and .next (.14) exist -> both protected alongside finals
+            gh.add_asset(ch["id"], "update-s2.json", self._make_desktop_files("26.1103.13", 2, test=True)["update.json"])
+            prot = sync.protected_desktop_releases("o/r", gh.list_releases("o/r"))
+            self.assertEqual(
+                prot,
+                ["desktop-v26.1103.13", "desktop-v26.1103.14", "desktop-v26.1103.12", "desktop-v26.1103.11"],
+            )
+
+            # Unmappable live version -> must exit non-zero
+            bad_doc = json.dumps({"version": "26.1103.99-beta", "fork": {"format": 2}, "platforms": {}}).encode()
+            gh.assets[ch["id"]].pop("update-s2.json.next")
+            gh.assets[ch["id"]].pop("update-s2.json")
+            gh.add_asset(ch["id"], "update-s2.json", bad_doc)
+            with self.assertRaises(SystemExit):
+                sync.protected_desktop_releases("o/r", gh.list_releases("o/r"))
+
+        # validate_desktop_update_json rejects version mismatching tag
+        ok, msg = releases.validate_desktop_update_json(
+            "desktop-v26.1103.13",
+            json.dumps({"version": "26.1103.13-beta", "fork": {"format": 2}}).encode(),
+        )
+        self.assertFalse(ok)
+        self.assertIn("does not match tag version", msg)
+
+    def test_write_readback_mismatch_isolates_s1_from_s2(self) -> None:
+        gh = FakeGitHub()
+        gh.add_release("core-v26.1111.24", body=releases.CORE_GATE_MARKER, files=make_core_files("v26.1111.24", fmt=1))
+        gh.add_release("core-v26.1111.25", body=releases.CORE_GATE_MARKER, files=make_core_files("v26.1111.25", fmt=2))
+        orig_assets = gh.list_assets
+
+        def flaky_assets(repo, rid):
+            res = orig_assets(repo, rid)
+            rel = gh.releases[rid]
+            if rel["tag_name"] == "core-latest" and "version.txt" in res:
+                # Corrupt readback digest for s1 version.txt only
+                res["version.txt"]["digest"] = "sha256:" + "0" * 64
+            return res
+
+        with (
+            mock.patch.object(releases, "assets", side_effect=orig_assets),
+            mock.patch.object(releases, "download", side_effect=gh.download),
+            mock.patch.object(sync, "api", side_effect=gh.api),
+            mock.patch.object(sync, "assets", side_effect=flaky_assets),
+            mock.patch.object(sync, "download", side_effect=gh.download),
+            mock.patch.object(sync, "upload", side_effect=gh.upload),
+        ):
+            with self.assertRaises(SystemExit):
+                sync.sync_core("o/r", gh.list_releases("o/r"))
+        ch = next(r for r in gh.list_releases("o/r") if r["tag_name"] == "core-latest")
+        files = orig_assets("o/r", ch["id"])
+        self.assertEqual(gh.download("o/r", files["version-s2.txt"]), b"v26.1111.25\n")
+
 
 if __name__ == "__main__":
     unittest.main()

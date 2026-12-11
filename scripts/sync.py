@@ -151,7 +151,7 @@ def write(repo, release, name, data):
     api(f"repos/{repo}/releases/assets/{new['id']}", "PATCH", {"name": name})
     written = assets(repo, release["id"]).get(name)
     if written is None or digest(repo, written) != sha256(data):
-        sys.exit(f"{release['tag_name']}/{name} did not read back as written")
+        raise RuntimeError(f"{release['tag_name']}/{name} did not read back as written")
     print(f"{release['tag_name']}/{name} updated")
 
 
@@ -322,17 +322,46 @@ def protected_desktop_releases(repo, all_releases, series=DESKTOP_SERIES):
     for series_id, lower, upper, active, _, feed_update, _, _ in desktop_series_bounds(series):
         if not active:
             continue
-        live_tag = None
-        if feed_update in channel_files:
+        series_tags = {
+            release["tag_name"]
+            for version, release in desktop_versions
+            if version >= lower and (upper is None or version < upper)
+        }
+        staged = f"{feed_update}.next"
+        has_live = feed_update in channel_files
+        has_staged = staged in channel_files
+        if not has_live and has_staged:
+            sys.exit(
+                f"desktop-updater/{feed_update} rename is incomplete (only {staged} exists) for {series_id}"
+            )
+
+        live_tags = []
+        for asset_name in (feed_update, staged):
+            if asset_name not in channel_files:
+                continue
             try:
-                doc = json.loads(download(repo, channel_files[feed_update]).decode("utf-8"))
-                ver = str(doc.get("version") or "").strip().lstrip("v")
+                doc = json.loads(download(repo, channel_files[asset_name]).decode("utf-8"))
             except Exception as exc:
-                sys.exit(f"failed to read live desktop-updater/{feed_update} for {series_id}: {exc}")
+                sys.exit(f"failed to read live desktop-updater/{asset_name} for {series_id}: {exc}")
+            if not isinstance(doc, dict) or not isinstance(doc.get("version"), str):
+                sys.exit(f"live desktop-updater/{asset_name} for {series_id} has invalid version field")
+            ver = doc["version"].strip().lstrip("v")
             if not ver:
-                sys.exit(f"live desktop-updater/{feed_update} for {series_id} has empty version")
-            if ver != "0.0.0":
-                live_tag = f"desktop-v{ver}"
+                sys.exit(f"live desktop-updater/{asset_name} for {series_id} has empty version")
+            if ver == "0.0.0":
+                platforms = doc.get("platforms")
+                if platforms is not None and platforms != {}:
+                    sys.exit(
+                        f"live desktop-updater/{asset_name} for {series_id} has version 0.0.0 with non-empty platforms"
+                    )
+                continue
+            candidate_tag = f"desktop-v{ver}"
+            if candidate_tag not in series_tags:
+                sys.exit(
+                    f"live desktop-updater/{asset_name} for {series_id} references unknown or cross-series release {candidate_tag}"
+                )
+            if candidate_tag not in live_tags:
+                live_tags.append(candidate_tag)
 
         finals = []
         for version, release in desktop_versions:
@@ -347,7 +376,7 @@ def protected_desktop_releases(repo, all_releases, series=DESKTOP_SERIES):
             if len(finals) >= 2:
                 break
 
-        for tag in ([live_tag] if live_tag else []) + finals[:2]:
+        for tag in live_tags + finals[:2]:
             if tag not in protected:
                 protected.append(tag)
     return protected
@@ -378,7 +407,10 @@ def sync_android(repo, all_releases, series=ANDROID_SERIES):
             if target is None:
                 target = channel(repo, all_releases, "android-updater")
             text = chosen["tag_name"][len("android-v"):] + "\n"
-            write(repo, target, feed_file, text.encode())
+            try:
+                write(repo, target, feed_file, text.encode())
+            except RuntimeError as exc:
+                sys.exit(str(exc))
         else:
             print(f"no complete final Android release for {feed_file}")
             remove_asset_if_present(repo, target, feed_file)
