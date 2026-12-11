@@ -2,6 +2,7 @@
 
 usage: sync.py <repo> <product> [--withdraw <tag>]
        sync.py <repo> core --latest-core-baseline
+       sync.py <repo> desktop --protected-releases
        sync.py <repo> android --check-series <tag> <feed_file>
        sync.py <repo> android --protected-releases
 
@@ -12,13 +13,20 @@ release, a test release (a pre-release whose update.json is marked fork.test) or
 one (a pre-release without that mark), which no channel points at. An Android release is a
 final release or a withdrawn one (a pre-release).
 
-  core-latest      version.txt: the newest complete core version
-  desktop-updater  update.json: that of the newest final or test desktop release
-                   version.txt, byway-desktop-install-linux.sh: those of the newest final one
-  android-updater  per-series version feed files (see ANDROID_SERIES): each active series gets
-                   the newest complete final Android version in its half-open version interval,
-                   or has its feed file removed when none exists; retired series always have
-                   their feed file removed.
+  core-latest      per-series version feed files (see releases.CORE_SERIES):
+                   version.txt (s1), version-s2.txt (s2)
+  desktop-updater  per-series feeds (see releases.DESKTOP_SERIES):
+                   s1: update.json / version.txt / byway-desktop-install-linux.sh
+                   s2: update-s2.json / version-s2.txt / byway-desktop-install-linux-s2.sh
+                   When an active series had non-draft history but has no eligible release
+                   left (e.g. its only release was withdrawn), an empty candidate manifest
+                   ({"version": "0.0.0", "platforms": {}}) is written to feed_update so
+                   clients invalidate cached updates, and feed_version/feed_linux_script
+                   are removed.
+  android-updater  per-series version feed files (see releases.ANDROID_SERIES): each active
+                   series gets the newest complete final Android version in its half-open
+                   interval, or has its feed file removed when none exists; retired series
+                   always have their feed file removed.
 
 Withdrawing marks a final desktop or Android release as a pre-release (idempotently if already
 withdrawn), then syncs.
@@ -29,10 +37,15 @@ import re
 import sys
 
 from releases import (
+    ANDROID_SERIES,
+    CORE_SERIES,
     DEBRAND_FIRST_VERSION,
+    DESKTOP_SERIES,
     api,
     assets,
     complete,
+    core_series_bounds,
+    desktop_series_bounds,
     digest,
     download,
     releases,
@@ -42,26 +55,13 @@ from releases import (
 
 VERSION = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 INSTALLER = "byway-desktop-install-linux.sh"
+EMPTY_DESKTOP_UPDATE = (json.dumps({"version": "0.0.0", "platforms": {}}, indent=2) + "\n").encode("utf-8")
 CHANNELS = {
     "core-latest": ("core", "Newest version of byway-core."),
     "desktop-updater": ("desktop", "Update feed of byway-desktop."),
     "android-updater": ("android", "Update feed of byway-android."),
 }
 APPS = ("desktop", "android")
-
-# Reserved for Stage 2 CVR rename: mirrors ANDROID_SERIES if a new core-latest feed file
-# (e.g. version-s2.txt) is introduced alongside version.txt.
-CORE_SERIES = (
-    ("version.txt", (0, 0, 0), True),
-)
-
-# Ordered Android installation series: (feed_file, min_version, active).
-# Each entry owns [min_version, next_min_version). Retiring an older series sets active=False
-# while preserving its version boundary so historic tags never reclassify into a later series.
-ANDROID_SERIES = (
-    ("version.txt", (0, 0, 0), False),
-    ("version-s2.txt", (26, 1126, 15), True),
-)
 
 
 def parse_version_tag(product, tag):
@@ -99,7 +99,7 @@ def check_android_series(tag, expected_feed, series=ANDROID_SERIES):
 
 
 def versions(repo, all_releases, product):
-    """(version, release) of the published releases of a product, newest first."""
+    """(version, release) of the published (non-draft) releases of a product, newest first."""
     found = []
     for release in all_releases:
         parsed = parse_version_tag(product, release["tag_name"])
@@ -174,55 +174,145 @@ def desktop_state(repo, release, files):
     return "test" if update.get("fork", {}).get("test") else "withdrawn"
 
 
-def sync_core(repo, all_releases):
-    for version, release in versions(repo, all_releases, "core"):
-        if release.get("prerelease"):
-            continue
-        if complete(repo, release):
-            text = release["tag_name"][len("core-"):] + "\n"
-            write(repo, channel(repo, all_releases, "core-latest"), "version.txt", text.encode())
-            return
-        print(f"{release['tag_name']} is incomplete, skipped")
-
-    # Distinguish initial bootstrap (no existing channel file) from a broken/stale channel pointer.
+def sync_core(repo, all_releases, series=CORE_SERIES):
+    core_versions = versions(repo, all_releases, "core")
     target = next((r for r in all_releases if r["tag_name"] == "core-latest"), None)
-    if target is not None:
-        target_files = assets(repo, target["id"])
-        if "version.txt" in target_files:
-            existing = download(repo, target_files["version.txt"]).decode("utf-8", errors="replace").strip()
-            sys.exit(
-                f"core-latest/version.txt currently points to {existing!r}, but no complete core release exists"
-            )
-    print("no complete core release")
 
+    for series_id, feed_file, lower, upper, active, _ in core_series_bounds(series):
+        if not active:
+            remove_asset_if_present(repo, target, feed_file)
+            continue
 
-def sync_desktop(repo, all_releases):
-    feed = final = None
-    for version, release in versions(repo, all_releases, "desktop"):
-        if feed and final:
-            break
-        if not complete(repo, release):
+        chosen = None
+        for version, release in core_versions:
+            if version < lower or (upper is not None and version >= upper):
+                continue
+            if release.get("prerelease"):
+                continue
+            if complete(repo, release):
+                chosen = release
+                break
             print(f"{release['tag_name']} is incomplete, skipped")
+
+        if chosen is not None:
+            if target is None:
+                target = channel(repo, all_releases, "core-latest")
+            text = chosen["tag_name"][len("core-"):] + "\n"
+            write(repo, target, feed_file, text.encode())
             continue
-        files = assets(repo, release["id"])
-        state = desktop_state(repo, release, files)
-        if state == "withdrawn":
+
+        # Distinguish initial bootstrap (no existing channel file) from a broken/stale channel pointer.
+        if target is not None:
+            target_files = assets(repo, target["id"])
+            if feed_file in target_files:
+                existing = download(repo, target_files[feed_file]).decode("utf-8", errors="replace").strip()
+                sys.exit(
+                    f"core-latest/{feed_file} currently points to {existing!r}, but no complete core release exists for {series_id}"
+                )
+        print(f"no complete core release for {series_id} ({feed_file})")
+
+
+def sync_desktop(repo, all_releases, series=DESKTOP_SERIES):
+    desktop_versions = versions(repo, all_releases, "desktop")
+    target = next((r for r in all_releases if r["tag_name"] == "desktop-updater"), None)
+
+    for (
+        series_id,
+        lower,
+        upper,
+        active,
+        _,
+        feed_update,
+        feed_version,
+        feed_linux_script,
+    ) in desktop_series_bounds(series):
+        if not active:
+            remove_asset_if_present(repo, target, feed_update)
+            remove_asset_if_present(repo, target, feed_version)
+            remove_asset_if_present(repo, target, feed_linux_script)
             continue
+
+        in_series = [
+            (version, release)
+            for version, release in desktop_versions
+            if version >= lower and (upper is None or version < upper)
+        ]
+        has_history = bool(in_series)
+
+        feed = final = None
+        for _, release in in_series:
+            if feed and final:
+                break
+            if not complete(repo, release):
+                print(f"{release['tag_name']} is incomplete, skipped")
+                continue
+            files = assets(repo, release["id"])
+            state = desktop_state(repo, release, files)
+            if state == "withdrawn":
+                continue
+            if feed is None:
+                feed = files
+            if final is None and state == "final":
+                final = (release, files)
+
         if feed is None:
-            feed = files
-        if final is None and state == "final":
-            final = (release, files)
-    if feed is None:
-        print("no complete desktop release")
-        return
-    target = channel(repo, all_releases, "desktop-updater")
-    write(repo, target, "update.json", download(repo, feed["update.json"]))
-    if final is None:
-        print("no final desktop release yet: version.txt and the installer are left as they are")
-        return
-    release, files = final
-    write(repo, target, "version.txt", (release["tag_name"][len("desktop-v"):] + "\n").encode())
-    write(repo, target, INSTALLER, download(repo, files[INSTALLER]))
+            if has_history:
+                if target is None:
+                    target = channel(repo, all_releases, "desktop-updater")
+                write(repo, target, feed_update, EMPTY_DESKTOP_UPDATE)
+                remove_asset_if_present(repo, target, feed_version)
+                remove_asset_if_present(repo, target, feed_linux_script)
+                print(f"warning: desktop series {series_id} has no eligible release; wrote empty {feed_update}")
+            else:
+                print(f"no desktop release yet for {series_id}")
+            continue
+
+        if target is None:
+            target = channel(repo, all_releases, "desktop-updater")
+        write(repo, target, feed_update, download(repo, feed["update.json"]))
+        if final is None:
+            remove_asset_if_present(repo, target, feed_version)
+            remove_asset_if_present(repo, target, feed_linux_script)
+            print(f"warning: desktop series {series_id} has no final release; removed {feed_version} and {feed_linux_script}")
+            continue
+
+        release, files = final
+        write(repo, target, feed_version, (release["tag_name"][len("desktop-v"):] + "\n").encode())
+        write(repo, target, feed_linux_script, download(repo, files[INSTALLER]))
+
+
+def protected_desktop_releases(repo, all_releases, series=DESKTOP_SERIES):
+    """For each active desktop series, protects:
+    1) current feed_update release (final or test),
+    2) latest complete final release,
+    3) previous complete final release (rollback target if latest final is withdrawn).
+    """
+    desktop_versions = versions(repo, all_releases, "desktop")
+    protected = []
+    for _, lower, upper, active, _, _, _, _ in desktop_series_bounds(series):
+        if not active:
+            continue
+        feed_tag = None
+        finals = []
+        for version, release in desktop_versions:
+            if version < lower or (upper is not None and version >= upper):
+                continue
+            if not complete(repo, release):
+                continue
+            files = assets(repo, release["id"])
+            state = desktop_state(repo, release, files)
+            if state == "withdrawn":
+                continue
+            if feed_tag is None:
+                feed_tag = release["tag_name"]
+            if state == "final":
+                finals.append(release["tag_name"])
+            if feed_tag is not None and len(finals) >= 2:
+                break
+        for tag in ([feed_tag] if feed_tag else []) + finals[:2]:
+            if tag not in protected:
+                protected.append(tag)
+    return protected
 
 
 def sync_android(repo, all_releases, series=ANDROID_SERIES):
@@ -303,11 +393,17 @@ def main(repo, product, *rest):
         check_android_series(rest[1], rest[2])
         return
     if rest and rest[0] == "--protected-releases":
-        if product != "android" or len(rest) != 1:
+        if len(rest) != 1:
             sys.exit(__doc__)
-        for tag in protected_android_releases(repo, releases(repo)):
-            print(tag)
-        return
+        if product == "android":
+            for tag in protected_android_releases(repo, releases(repo)):
+                print(tag)
+            return
+        if product == "desktop":
+            for tag in protected_desktop_releases(repo, releases(repo)):
+                print(tag)
+            return
+        sys.exit(__doc__)
 
     all_releases = releases(repo)
     if rest:

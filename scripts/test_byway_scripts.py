@@ -16,6 +16,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import core_gate
+import plan
 import publish
 import releases
 import sync
@@ -401,7 +402,8 @@ class TestCoreReleaseGates(unittest.TestCase):
             sync.sync_core("o/r", gh.list_releases("o/r"))
             ch = next(r for r in gh.list_releases("o/r") if r["tag_name"] == "core-latest")
             ch_files = gh.list_assets("o/r", ch["id"])
-            self.assertEqual(gh.download("o/r", ch_files["version.txt"]), b"v26.1111.26\n")
+            self.assertEqual(gh.download("o/r", ch_files["version.txt"]), b"v26.1111.23\n")
+            self.assertEqual(gh.download("o/r", ch_files["version-s2.txt"]), b"v26.1111.26\n")
 
         # Idempotent publish re-run against .27 (which has 16th extra remote asset) must also fail
         with tempfile.TemporaryDirectory() as tmp:
@@ -705,6 +707,159 @@ class TestCoreSensitivityGate(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     publish.main("o/r", "core-v26.1111.24", str(root), expected_manifest=str(manifest))
                 mock_gh.assert_not_called()
+
+
+class TestStage2SeriesPipeline(unittest.TestCase):
+    @staticmethod
+    def _make_desktop_files(ver: str, fmt: int, *, test: bool = False) -> dict[str, bytes]:
+        update_doc = {
+            "version": ver,
+            "platforms": {},
+            "fork": {"format": fmt, **({"test": True} if test else {})},
+        }
+        update_bytes = json.dumps(update_doc).encode("utf-8")
+        installer_bytes = f"#!/bin/sh\n# installer {ver}\n".encode("utf-8")
+        checksums = (
+            f"{releases.sha256(update_bytes)}  update.json\n"
+            f"{releases.sha256(installer_bytes)}  byway-desktop-install-linux.sh\n"
+        ).encode("utf-8")
+        return {
+            "update.json": update_bytes,
+            "byway-desktop-install-linux.sh": installer_bytes,
+            "checksums.txt": checksums,
+        }
+
+    def test_plan_selects_series_core_feed_and_rejects_mismatch(self):
+        feeds = {"version.txt": "v26.1111.24", "version-s2.txt": "v26.1111.25"}
+        p_s1 = plan.plan_release("desktop-v26.1103.10", "o/r", "false", fetch_fn=lambda _r, f: feeds[f])
+        self.assertEqual(p_s1["series"], "s1")
+        self.assertEqual(p_s1["payload_format"], "1")
+        self.assertEqual(p_s1["core_version"], "v26.1111.24")
+
+        p_s2 = plan.plan_release("desktop-v26.1103.11", "o/r", "false", fetch_fn=lambda _r, f: feeds[f])
+        self.assertEqual(p_s2["series"], "s2")
+        self.assertEqual(p_s2["payload_format"], "2")
+        self.assertEqual(p_s2["core_version"], "v26.1111.25")
+
+        p_android = plan.plan_release("android-v26.1126.15", "o/r", "false", fetch_fn=lambda _r, f: feeds[f])
+        self.assertEqual(p_android["core_version"], "v26.1111.24")
+
+        # Mismatched core feed version for s2 desktop fails immediately
+        with self.assertRaises(SystemExit):
+            plan.plan_release("desktop-v26.1103.11", "o/r", "false", fetch_fn=lambda _r, _f: "v26.1111.24")
+
+    def test_publish_desktop_enforces_series_payload_format_before_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets_dir = root / "assets"
+            assets_dir.mkdir()
+            (root / "notes.md").write_text("desktop\n", encoding="utf-8")
+            (root / "release.json").write_text(json.dumps({"title": "desktop", "prerelease": False}), encoding="utf-8")
+            # s2 tag with format 1 update.json must be rejected with zero GitHub calls
+            (assets_dir / "update.json").write_text(json.dumps({"version": "26.1103.11", "fork": {"format": 1}}), encoding="utf-8")
+            with mock.patch.object(releases, "gh") as mock_gh:
+                with self.assertRaises(SystemExit):
+                    publish.main("o/r", "desktop-v26.1103.11", str(root))
+                mock_gh.assert_not_called()
+
+            # s1 tag with format 2 update.json must also be rejected with zero GitHub calls
+            (assets_dir / "update.json").write_text(json.dumps({"version": "26.1103.10", "fork": {"format": 2}}), encoding="utf-8")
+            with mock.patch.object(releases, "gh") as mock_gh:
+                with self.assertRaises(SystemExit):
+                    publish.main("o/r", "desktop-v26.1103.10", str(root))
+                mock_gh.assert_not_called()
+
+    def test_desktop_dual_series_sync_withdrawal_empty_sentinel_and_protection(self):
+        gh = FakeGitHub()
+        # 1. Two s1 finals exist; s2 has never published yet
+        gh.add_release("desktop-v26.1103.9", files=self._make_desktop_files("26.1103.9", 1))
+        gh.add_release("desktop-v26.1103.10", files=self._make_desktop_files("26.1103.10", 1))
+
+        def run_sync(series=releases.DESKTOP_SERIES):
+            with (
+                mock.patch.object(sync, "api", gh.api),
+                mock.patch.object(sync, "assets", gh.list_assets),
+                mock.patch.object(sync, "download", gh.download),
+                mock.patch.object(sync, "upload", gh.upload),
+                mock.patch.object(releases, "assets", gh.list_assets),
+                mock.patch.object(releases, "download", gh.download),
+            ):
+                sync.sync_desktop("o/r", gh.list_releases("o/r"), series=series)
+
+        def get_protected(series=releases.DESKTOP_SERIES):
+            with (
+                mock.patch.object(sync, "assets", gh.list_assets),
+                mock.patch.object(sync, "download", gh.download),
+                mock.patch.object(releases, "assets", gh.list_assets),
+                mock.patch.object(releases, "download", gh.download),
+            ):
+                return sync.protected_desktop_releases("o/r", gh.list_releases("o/r"), series=series)
+
+        def channel_files():
+            ch = next(r for r in gh.list_releases("o/r") if r["tag_name"] == "desktop-updater")
+            return gh.list_assets("o/r", ch["id"])
+
+        run_sync()
+        files = channel_files()
+        self.assertIn("update.json", files)
+        self.assertEqual(gh.download("o/r", files["version.txt"]), b"26.1103.10\n")
+        self.assertNotIn("update-s2.json", files)
+        self.assertEqual(get_protected(), ["desktop-v26.1103.10", "desktop-v26.1103.9"])
+
+        # 2. Add s2 test-only release: update-s2.json created, version-s2.txt & script NOT created
+        gh.add_release("desktop-v26.1103.11", prerelease=True, files=self._make_desktop_files("26.1103.11", 2, test=True))
+        run_sync()
+        files = channel_files()
+        self.assertEqual(json.loads(gh.download("o/r", files["update-s2.json"]))["version"], "26.1103.11")
+        self.assertNotIn("version-s2.txt", files)
+        self.assertNotIn("byway-desktop-install-linux-s2.sh", files)
+
+        # 3. Add two s2 finals: both s1 and s2 have full feeds and 2-final protection
+        gh.add_release("desktop-v26.1103.12", files=self._make_desktop_files("26.1103.12", 2))
+        gh.add_release("desktop-v26.1103.13", files=self._make_desktop_files("26.1103.13", 2))
+        run_sync()
+        files = channel_files()
+        self.assertEqual(gh.download("o/r", files["version-s2.txt"]), b"26.1103.13\n")
+        self.assertIn("byway-desktop-install-linux-s2.sh", files)
+        self.assertEqual(
+            get_protected(),
+            ["desktop-v26.1103.10", "desktop-v26.1103.9", "desktop-v26.1103.13", "desktop-v26.1103.12"],
+        )
+
+        # 4. Withdraw both s2 finals while test 26.1103.11 remains -> stale version-s2.txt & script REMOVED
+        for r in gh.releases.values():
+            if r["tag_name"] in ("desktop-v26.1103.12", "desktop-v26.1103.13"):
+                r["prerelease"] = True
+        run_sync()
+        files = channel_files()
+        self.assertEqual(json.loads(gh.download("o/r", files["update-s2.json"]))["version"], "26.1103.11")
+        self.assertNotIn("version-s2.txt", files)
+        self.assertNotIn("byway-desktop-install-linux-s2.sh", files)
+
+        # 5. Withdraw ALL s1 releases -> empty candidate sentinel 0.0.0 written to update.json, version.txt/script removed
+        for r in gh.releases.values():
+            if r["tag_name"] in ("desktop-v26.1103.9", "desktop-v26.1103.10"):
+                r["prerelease"] = True
+        run_sync()
+        files = channel_files()
+        empty = json.loads(gh.download("o/r", files["update.json"]))
+        self.assertEqual(empty, {"version": "0.0.0", "platforms": {}})
+        self.assertNotIn("version.txt", files)
+        self.assertNotIn("byway-desktop-install-linux.sh", files)
+        # s2 stays intact
+        self.assertEqual(json.loads(gh.download("o/r", files["update-s2.json"]))["version"], "26.1103.11")
+
+        # 6. Retire s1 -> all s1 channel files removed
+        retired_s1 = (
+            ("s1", (0, 0, 0), False, 1, "update.json", "version.txt", "byway-desktop-install-linux.sh"),
+            ("s2", releases.DESKTOP_S2_MIN, True, 2, "update-s2.json", "version-s2.txt", "byway-desktop-install-linux-s2.sh"),
+        )
+        run_sync(series=retired_s1)
+        files = channel_files()
+        self.assertNotIn("update.json", files)
+        self.assertNotIn("version.txt", files)
+        self.assertNotIn("byway-desktop-install-linux.sh", files)
+        self.assertEqual(get_protected(series=retired_s1), ["desktop-v26.1103.11"])
 
 
 if __name__ == "__main__":

@@ -35,6 +35,8 @@ jobs:
       product: ${{ steps.plan.outputs.product }}
       version: ${{ steps.plan.outputs.version }}
       app_version: ${{ steps.plan.outputs.app_version }}
+      series: ${{ steps.plan.outputs.series }}
+      payload_format: ${{ steps.plan.outputs.payload_format }}
       core_version: ${{ steps.plan.outputs.core_version }}
       source: ${{ steps.plan.outputs.source }}
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -118,6 +120,8 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       APP_VERSION: ${{ needs.plan.outputs.app_version }}
+      SERIES: ${{ needs.plan.outputs.series }}
+      PAYLOAD_FORMAT: ${{ needs.plan.outputs.payload_format }}
       CORE_VERSION: ${{ needs.plan.outputs.core_version }}
     steps:
       - name: Mask
@@ -180,6 +184,8 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       APP_VERSION: ${{ needs.plan.outputs.app_version }}
+      SERIES: ${{ needs.plan.outputs.series }}
+      PAYLOAD_FORMAT: ${{ needs.plan.outputs.payload_format }}
     steps:
       - name: Mask
         env:

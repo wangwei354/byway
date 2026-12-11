@@ -33,13 +33,16 @@ from releases import (
     api,
     assets,
     complete,
+    desktop_series_for,
     download,
     expected_core_assets,
     parse_checksums,
     parse_core_tag,
+    parse_desktop_tag,
     releases,
     sha256,
     upload,
+    validate_desktop_update_json,
 )
 from scan_public import parse_masks, scan_memory_files, scan_text
 
@@ -135,6 +138,16 @@ def main(repo, tag, directory, expected_manifest=None):
     elif product == "desktop":
         if "update.json" not in files:
             sys.exit(f"{tag}: desktop asset directory missing update.json")
+        desktop_info = parse_desktop_tag(tag)
+        if desktop_info is None:
+            sys.exit(f"{tag}: invalid desktop release tag")
+        _, ver_tuple = desktop_info
+        series_id, active, _, _, _, _ = desktop_series_for(ver_tuple)
+        if not active:
+            sys.exit(f"{tag}: desktop series {series_id} is retired")
+        ok, reason = validate_desktop_update_json(tag, files["update.json"])
+        if not ok:
+            sys.exit(reason)
 
     if is_new_core:
         notes = _ensure_gate_marker(notes)
