@@ -177,44 +177,53 @@ def desktop_state(repo, release, files):
 def sync_core(repo, all_releases, series=CORE_SERIES):
     core_versions = versions(repo, all_releases, "core")
     target = next((r for r in all_releases if r["tag_name"] == "core-latest"), None)
+    errors = []
 
     for series_id, feed_file, lower, upper, active, _ in core_series_bounds(series):
-        if not active:
-            remove_asset_if_present(repo, target, feed_file)
-            continue
-
-        chosen = None
-        for version, release in core_versions:
-            if version < lower or (upper is not None and version >= upper):
+        try:
+            if not active:
+                remove_asset_if_present(repo, target, feed_file)
                 continue
-            if release.get("prerelease"):
+
+            chosen = None
+            for version, release in core_versions:
+                if version < lower or (upper is not None and version >= upper):
+                    continue
+                if release.get("prerelease"):
+                    continue
+                if complete(repo, release):
+                    chosen = release
+                    break
+                print(f"{release['tag_name']} is incomplete, skipped")
+
+            if chosen is not None:
+                if target is None:
+                    target = channel(repo, all_releases, "core-latest")
+                text = chosen["tag_name"][len("core-"):] + "\n"
+                write(repo, target, feed_file, text.encode())
                 continue
-            if complete(repo, release):
-                chosen = release
-                break
-            print(f"{release['tag_name']} is incomplete, skipped")
 
-        if chosen is not None:
-            if target is None:
-                target = channel(repo, all_releases, "core-latest")
-            text = chosen["tag_name"][len("core-"):] + "\n"
-            write(repo, target, feed_file, text.encode())
-            continue
+            # Distinguish initial bootstrap (no existing channel file) from a broken/stale channel pointer.
+            if target is not None:
+                target_files = assets(repo, target["id"])
+                if feed_file in target_files:
+                    existing = download(repo, target_files[feed_file]).decode("utf-8", errors="replace").strip()
+                    errors.append(
+                        f"core-latest/{feed_file} currently points to {existing!r}, but no complete core release exists for {series_id}"
+                    )
+                    continue
+            print(f"no complete core release for {series_id} ({feed_file})")
+        except Exception as exc:
+            errors.append(f"core series {series_id} ({feed_file}) sync failed: {exc}")
 
-        # Distinguish initial bootstrap (no existing channel file) from a broken/stale channel pointer.
-        if target is not None:
-            target_files = assets(repo, target["id"])
-            if feed_file in target_files:
-                existing = download(repo, target_files[feed_file]).decode("utf-8", errors="replace").strip()
-                sys.exit(
-                    f"core-latest/{feed_file} currently points to {existing!r}, but no complete core release exists for {series_id}"
-                )
-        print(f"no complete core release for {series_id} ({feed_file})")
+    if errors:
+        sys.exit("; ".join(errors))
 
 
 def sync_desktop(repo, all_releases, series=DESKTOP_SERIES):
     desktop_versions = versions(repo, all_releases, "desktop")
     target = next((r for r in all_releases if r["tag_name"] == "desktop-updater"), None)
+    errors = []
 
     for (
         series_id,
@@ -226,73 +235,105 @@ def sync_desktop(repo, all_releases, series=DESKTOP_SERIES):
         feed_version,
         feed_linux_script,
     ) in desktop_series_bounds(series):
-        if not active:
-            remove_asset_if_present(repo, target, feed_update)
-            remove_asset_if_present(repo, target, feed_version)
-            remove_asset_if_present(repo, target, feed_linux_script)
-            continue
-
-        in_series = [
-            (version, release)
-            for version, release in desktop_versions
-            if version >= lower and (upper is None or version < upper)
-        ]
-        has_history = bool(in_series)
-
-        feed = final = None
-        for _, release in in_series:
-            if feed and final:
-                break
-            if not complete(repo, release):
-                print(f"{release['tag_name']} is incomplete, skipped")
-                continue
-            files = assets(repo, release["id"])
-            state = desktop_state(repo, release, files)
-            if state == "withdrawn":
-                continue
-            if feed is None:
-                feed = files
-            if final is None and state == "final":
-                final = (release, files)
-
-        if feed is None:
-            if has_history:
-                if target is None:
-                    target = channel(repo, all_releases, "desktop-updater")
-                write(repo, target, feed_update, EMPTY_DESKTOP_UPDATE)
+        try:
+            if not active:
+                remove_asset_if_present(repo, target, feed_update)
                 remove_asset_if_present(repo, target, feed_version)
                 remove_asset_if_present(repo, target, feed_linux_script)
-                print(f"warning: desktop series {series_id} has no eligible release; wrote empty {feed_update}")
-            else:
-                print(f"no desktop release yet for {series_id}")
-            continue
+                continue
 
-        if target is None:
-            target = channel(repo, all_releases, "desktop-updater")
-        write(repo, target, feed_update, download(repo, feed["update.json"]))
-        if final is None:
-            remove_asset_if_present(repo, target, feed_version)
-            remove_asset_if_present(repo, target, feed_linux_script)
-            print(f"warning: desktop series {series_id} has no final release; removed {feed_version} and {feed_linux_script}")
-            continue
+            in_series = [
+                (version, release)
+                for version, release in desktop_versions
+                if version >= lower and (upper is None or version < upper)
+            ]
+            has_history = bool(in_series)
 
-        release, files = final
-        write(repo, target, feed_version, (release["tag_name"][len("desktop-v"):] + "\n").encode())
-        write(repo, target, feed_linux_script, download(repo, files[INSTALLER]))
+            feed = final = None
+            for _, release in in_series:
+                if feed and final:
+                    break
+                if not complete(repo, release):
+                    print(f"{release['tag_name']} is incomplete, skipped")
+                    continue
+                files = assets(repo, release["id"])
+                state = desktop_state(repo, release, files)
+                if state == "withdrawn":
+                    continue
+                if feed is None:
+                    feed = files
+                if final is None and state == "final":
+                    final = (release, files)
+
+            if feed is None:
+                if has_history:
+                    if target is None:
+                        target = channel(repo, all_releases, "desktop-updater")
+                    write(repo, target, feed_update, EMPTY_DESKTOP_UPDATE)
+                    remove_asset_if_present(repo, target, feed_version)
+                    remove_asset_if_present(repo, target, feed_linux_script)
+                    print(f"warning: desktop series {series_id} has no eligible release; wrote empty {feed_update}")
+                else:
+                    print(f"no desktop release yet for {series_id}")
+                continue
+
+            # Fetch all source assets before mutating the channel so a transient read error never half-writes.
+            feed_update_bytes = download(repo, feed["update.json"])
+            final_payload = None
+            if final is not None:
+                release, files = final
+                final_payload = (
+                    (release["tag_name"][len("desktop-v"):] + "\n").encode(),
+                    download(repo, files[INSTALLER]),
+                )
+
+            if target is None:
+                target = channel(repo, all_releases, "desktop-updater")
+            write(repo, target, feed_update, feed_update_bytes)
+            if final_payload is None:
+                remove_asset_if_present(repo, target, feed_version)
+                remove_asset_if_present(repo, target, feed_linux_script)
+                print(
+                    f"warning: desktop series {series_id} has no final release; removed {feed_version} and {feed_linux_script}"
+                )
+                continue
+
+            version_bytes, installer_bytes = final_payload
+            write(repo, target, feed_version, version_bytes)
+            write(repo, target, feed_linux_script, installer_bytes)
+        except Exception as exc:
+            errors.append(f"desktop series {series_id} sync failed: {exc}")
+
+    if errors:
+        sys.exit("; ".join(errors))
 
 
 def protected_desktop_releases(repo, all_releases, series=DESKTOP_SERIES):
     """For each active desktop series, protects:
-    1) current feed_update release (final or test),
+    1) the release currently referenced by the live desktop-updater feed_update asset (if non-empty),
     2) latest complete final release,
     3) previous complete final release (rollback target if latest final is withdrawn).
     """
     desktop_versions = versions(repo, all_releases, "desktop")
+    target = next((r for r in all_releases if r["tag_name"] == "desktop-updater"), None)
+    channel_files = assets(repo, target["id"]) if target is not None else {}
     protected = []
-    for _, lower, upper, active, _, _, _, _ in desktop_series_bounds(series):
+
+    for series_id, lower, upper, active, _, feed_update, _, _ in desktop_series_bounds(series):
         if not active:
             continue
-        feed_tag = None
+        live_tag = None
+        if feed_update in channel_files:
+            try:
+                doc = json.loads(download(repo, channel_files[feed_update]).decode("utf-8"))
+                ver = str(doc.get("version") or "").strip().lstrip("v")
+            except Exception as exc:
+                sys.exit(f"failed to read live desktop-updater/{feed_update} for {series_id}: {exc}")
+            if not ver:
+                sys.exit(f"live desktop-updater/{feed_update} for {series_id} has empty version")
+            if ver != "0.0.0":
+                live_tag = f"desktop-v{ver}"
+
         finals = []
         for version, release in desktop_versions:
             if version < lower or (upper is not None and version >= upper):
@@ -301,15 +342,12 @@ def protected_desktop_releases(repo, all_releases, series=DESKTOP_SERIES):
                 continue
             files = assets(repo, release["id"])
             state = desktop_state(repo, release, files)
-            if state == "withdrawn":
-                continue
-            if feed_tag is None:
-                feed_tag = release["tag_name"]
             if state == "final":
                 finals.append(release["tag_name"])
-            if feed_tag is not None and len(finals) >= 2:
+            if len(finals) >= 2:
                 break
-        for tag in ([feed_tag] if feed_tag else []) + finals[:2]:
+
+        for tag in ([live_tag] if live_tag else []) + finals[:2]:
             if tag not in protected:
                 protected.append(tag)
     return protected

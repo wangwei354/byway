@@ -28,11 +28,14 @@ import sys
 
 from releases import (
     CORE_GATE_MARKER,
+    CORE_SIGNED_TARGETS,
     DEBRAND_FIRST_VERSION,
+    DESKTOP_REQUIRED_ASSETS,
     PRODUCT_TAG_RE,
     api,
     assets,
     complete,
+    core_series_for,
     desktop_series_for,
     download,
     expected_core_assets,
@@ -42,6 +45,7 @@ from releases import (
     releases,
     sha256,
     upload,
+    validate_core_payload_zip,
     validate_desktop_update_json,
 )
 from scan_public import parse_masks, scan_memory_files, scan_text
@@ -107,10 +111,18 @@ def main(repo, tag, directory, expected_manifest=None):
             sys.exit(f"{tag}: core asset set mismatch (14 required): missing={missing}, extra={extra}")
         if version_tuple >= DEBRAND_FIRST_VERSION:
             is_new_core = True
+            series_id, _, active, _ = core_series_for(version_tuple)
+            if not active:
+                sys.exit(f"{tag}: core series {series_id} is retired")
             if not expected_manifest:
                 sys.exit(
                     f"{tag}: --expected-manifest <verified-assets.sha256> is mandatory for core >= v{'.'.join(map(str, DEBRAND_FIRST_VERSION))}"
                 )
+            for base in CORE_SIGNED_TARGETS:
+                zip_name = f"{base}-{version_str}.core.zip"
+                ok, reason = validate_core_payload_zip(tag, zip_name, files[zip_name])
+                if not ok:
+                    sys.exit(reason)
 
     if expected_manifest:
         if not os.path.isfile(expected_manifest):
@@ -136,8 +148,9 @@ def main(repo, tag, directory, expected_manifest=None):
         if expected_apk not in files:
             sys.exit(f"{tag}: android asset directory missing {expected_apk}")
     elif product == "desktop":
-        if "update.json" not in files:
-            sys.exit(f"{tag}: desktop asset directory missing update.json")
+        for req in DESKTOP_REQUIRED_ASSETS:
+            if req not in files:
+                sys.exit(f"{tag}: desktop asset directory missing {req}")
         desktop_info = parse_desktop_tag(tag)
         if desktop_info is None:
             sys.exit(f"{tag}: invalid desktop release tag")

@@ -2,6 +2,7 @@
 """Unit tests for releases.py, publish.py, sync.py, and core_gate.py."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -131,12 +133,28 @@ def canonical_core_asset_names(version: str) -> set[str]:
     }
 
 
-def make_core_files(version: str, seed: bytes = b"core") -> dict[str, bytes]:
+def make_core_zip_bytes(version: str, fmt: int, seed: bytes = b"core") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("manifest.json", json.dumps({"format": fmt, "kind": "core", "version": version}))
+        zf.writestr("payload.bin", seed)
+    return buf.getvalue()
+
+
+def make_core_files(version: str, seed: bytes = b"core", *, fmt: int | None = None) -> dict[str, bytes]:
     """Creates all 14 independently specified core assets plus checksums.txt."""
+    if fmt is None:
+        parsed = releases.parse_core_tag(f"core-{version}")
+        if parsed is not None:
+            _, _, _, fmt = releases.core_series_for(parsed[1])
+        else:
+            fmt = 1
     out = {}
     for name in sorted(canonical_core_asset_names(version)):
         if name == "version.txt":
             out[name] = f"{version}\n".encode()
+        elif name.endswith(".core.zip"):
+            out[name] = make_core_zip_bytes(version, fmt, seed + b":" + name.encode())
         else:
             out[name] = seed + b":" + name.encode()
     checksums = "".join(f"{releases.sha256(data)}  {name}\n" for name, data in sorted(out.items())).encode()
@@ -756,18 +774,125 @@ class TestStage2SeriesPipeline(unittest.TestCase):
             (root / "notes.md").write_text("desktop\n", encoding="utf-8")
             (root / "release.json").write_text(json.dumps({"title": "desktop", "prerelease": False}), encoding="utf-8")
             # s2 tag with format 1 update.json must be rejected with zero GitHub calls
+            (assets_dir / "byway-desktop-install-linux.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             (assets_dir / "update.json").write_text(json.dumps({"version": "26.1103.11", "fork": {"format": 1}}), encoding="utf-8")
             with mock.patch.object(releases, "gh") as mock_gh:
-                with self.assertRaises(SystemExit):
+                with self.assertRaises(SystemExit) as cm:
                     publish.main("o/r", "desktop-v26.1103.11", str(root))
+                self.assertIn("fork.format", str(cm.exception))
                 mock_gh.assert_not_called()
 
-            # s1 tag with format 2 update.json must also be rejected with zero GitHub calls
-            (assets_dir / "update.json").write_text(json.dumps({"version": "26.1103.10", "fork": {"format": 2}}), encoding="utf-8")
+            # s1 tag with format 2 update.json, bool, or float must also be rejected with zero GitHub calls
+            for bad_fmt in (2, True, 1.0):
+                (assets_dir / "update.json").write_text(
+                    json.dumps({"version": "26.1103.10", "fork": {"format": bad_fmt}}), encoding="utf-8"
+                )
+                with mock.patch.object(releases, "gh") as mock_gh:
+                    with self.assertRaises(SystemExit) as cm:
+                        publish.main("o/r", "desktop-v26.1103.10", str(root))
+                    self.assertIn("fork.format", str(cm.exception))
+                    mock_gh.assert_not_called()
+
+            # Missing fixed Linux installer script must be rejected pre-API
+            (assets_dir / "byway-desktop-install-linux.sh").unlink()
+            (assets_dir / "update.json").write_text(json.dumps({"version": "26.1103.11", "fork": {"format": 2}}), encoding="utf-8")
             with mock.patch.object(releases, "gh") as mock_gh:
-                with self.assertRaises(SystemExit):
-                    publish.main("o/r", "desktop-v26.1103.10", str(root))
+                with self.assertRaises(SystemExit) as cm:
+                    publish.main("o/r", "desktop-v26.1103.11", str(root))
+                self.assertIn("byway-desktop-install-linux.sh", str(cm.exception))
                 mock_gh.assert_not_called()
+
+    def test_core_s2_rejects_format_1_zip_in_publish_and_complete(self):
+        gh = FakeGitHub()
+        bad_files = make_core_files("v26.1111.25", fmt=1)
+        rel = gh.add_release("core-v26.1111.25", body=releases.CORE_GATE_MARKER, files=bad_files)
+        with mock.patch.object(releases, "assets", gh.list_assets), mock.patch.object(releases, "download", gh.download):
+            self.assertFalse(releases.complete("o/r", rel))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets_dir = root / "assets"
+            assets_dir.mkdir()
+            raw = dict(bad_files)
+            raw.pop("checksums.txt")
+            lines = []
+            for name, data in sorted(raw.items()):
+                (assets_dir / name).write_bytes(data)
+                lines.append(f"{releases.sha256(data)}  {name}\n")
+            manifest = root / "verified-assets.sha256"
+            manifest.write_text("".join(lines), encoding="utf-8")
+            (root / "notes.md").write_text("byway-core v26.1111.25\n", encoding="utf-8")
+            (root / "release.json").write_text(json.dumps({"title": "byway-core v26.1111.25", "prerelease": False}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"MASKS": TEST_MASKS}), mock.patch.object(releases, "gh") as mock_gh:
+                with self.assertRaises(SystemExit) as cm:
+                    publish.main("o/r", "core-v26.1111.25", str(root), expected_manifest=str(manifest))
+                self.assertIn("manifest.format", str(cm.exception))
+                mock_gh.assert_not_called()
+
+    def test_protected_desktop_keeps_live_test_release_before_resync(self):
+        gh = FakeGitHub()
+        gh.add_release("desktop-v26.1103.11", files=self._make_desktop_files("26.1103.11", 2))
+        gh.add_release("desktop-v26.1103.12", files=self._make_desktop_files("26.1103.12", 2))
+        gh.add_release("desktop-v26.1103.13", prerelease=True, files=self._make_desktop_files("26.1103.13", 2, test=True))
+        with (
+            mock.patch.object(sync, "api", gh.api),
+            mock.patch.object(sync, "assets", gh.list_assets),
+            mock.patch.object(sync, "download", gh.download),
+            mock.patch.object(sync, "upload", gh.upload),
+            mock.patch.object(releases, "assets", gh.list_assets),
+            mock.patch.object(releases, "download", gh.download),
+        ):
+            sync.sync_desktop("o/r", gh.list_releases("o/r"))
+            # Publish newer test release .14 without syncing yet: live feed still points to .13
+            gh.add_release("desktop-v26.1103.14", prerelease=True, files=self._make_desktop_files("26.1103.14", 2, test=True))
+            protected = sync.protected_desktop_releases("o/r", gh.list_releases("o/r"))
+            self.assertEqual(protected, ["desktop-v26.1103.13", "desktop-v26.1103.12", "desktop-v26.1103.11"])
+
+    def test_series_fault_isolation_allows_healthy_s2_to_sync(self):
+        # Desktop: s1 download raises 503 -> s2 still syncs, overall exits non-zero
+        gh = FakeGitHub()
+        r_s1 = gh.add_release("desktop-v26.1103.10", files=self._make_desktop_files("26.1103.10", 1))
+        gh.add_release("desktop-v26.1103.11", files=self._make_desktop_files("26.1103.11", 2))
+        s1_update_id = gh.assets[r_s1["id"]]["update.json"]["id"]
+
+        def flaky_download(repo, asset):
+            if asset["id"] == s1_update_id:
+                raise RuntimeError("HTTP 503 on s1 asset")
+            return gh.download(repo, asset)
+
+        with (
+            mock.patch.object(sync, "api", gh.api),
+            mock.patch.object(sync, "assets", gh.list_assets),
+            mock.patch.object(sync, "download", flaky_download),
+            mock.patch.object(sync, "upload", gh.upload),
+            mock.patch.object(releases, "assets", gh.list_assets),
+            mock.patch.object(releases, "download", flaky_download),
+        ):
+            with self.assertRaises(SystemExit):
+                sync.sync_desktop("o/r", gh.list_releases("o/r"))
+        ch = next(r for r in gh.list_releases("o/r") if r["tag_name"] == "desktop-updater")
+        ch_files = gh.list_assets("o/r", ch["id"])
+        self.assertIn("update-s2.json", ch_files)
+        self.assertEqual(gh.download("o/r", ch_files["version-s2.txt"]), b"26.1103.11\n")
+        self.assertNotIn("update.json", ch_files)
+
+        # Core: stale s1 pointer with no valid s1 release -> healthy s2 still writes version-s2.txt, overall exits non-zero
+        gh_core = FakeGitHub()
+        gh_core.add_release("core-latest", prerelease=True, files={"version.txt": b"v26.1111.24\n"})
+        gh_core.add_release("core-v26.1111.25", body=releases.CORE_GATE_MARKER, files=make_core_files("v26.1111.25", fmt=2))
+        with (
+            mock.patch.object(sync, "api", gh_core.api),
+            mock.patch.object(sync, "assets", gh_core.list_assets),
+            mock.patch.object(sync, "download", gh_core.download),
+            mock.patch.object(sync, "upload", gh_core.upload),
+            mock.patch.object(releases, "assets", gh_core.list_assets),
+            mock.patch.object(releases, "download", gh_core.download),
+        ):
+            with self.assertRaises(SystemExit):
+                sync.sync_core("o/r", gh_core.list_releases("o/r"))
+        ch_c = next(r for r in gh_core.list_releases("o/r") if r["tag_name"] == "core-latest")
+        ch_c_files = gh_core.list_assets("o/r", ch_c["id"])
+        self.assertEqual(gh_core.download("o/r", ch_c_files["version-s2.txt"]), b"v26.1111.25\n")
 
     def test_desktop_dual_series_sync_withdrawal_empty_sentinel_and_protection(self):
         gh = FakeGitHub()

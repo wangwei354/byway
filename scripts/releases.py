@@ -1,12 +1,14 @@
 """The GitHub release operations publish.py and sync.py share, through the gh CLI."""
 
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import tempfile
 import urllib.parse
+import zipfile
 
 PRODUCT_TAG_RE = re.compile(r"^(core|desktop|android)-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$")
 ANDROID_TAG_RE = re.compile(r"^android-v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
@@ -54,6 +56,11 @@ CORE_SIGNED_TARGETS = (
     "byway-core-linux-amd64-v2",
     "byway-core-linux-arm64",
     "byway-core-darwin-arm64",
+)
+
+DESKTOP_REQUIRED_ASSETS = (
+    "update.json",
+    "byway-desktop-install-linux.sh",
 )
 
 
@@ -122,10 +129,40 @@ def validate_desktop_update_json(tag, raw_bytes, series=DESKTOP_SERIES):
     if not isinstance(fork, dict):
         return False, f"{tag}: update.json missing fork object (series {series_id} requires format {expected_format})"
     actual_format = fork.get("format")
-    if actual_format != expected_format:
+    if type(actual_format) is not int or actual_format != expected_format:
         return (
             False,
             f"{tag}: update.json fork.format={actual_format!r} does not match series {series_id} format {expected_format}",
+        )
+    return True, ""
+
+
+def validate_core_payload_zip(tag, asset_name, raw_bytes, series=CORE_SERIES):
+    """Validates that a .core.zip archive carries manifest.json matching the tag's series format and version."""
+    core_info = parse_core_tag(tag)
+    if core_info is None:
+        return False, f"{tag} is not a core release tag"
+    version_str, version_tuple = core_info
+    series_id, _, _, expected_format = core_series_for(version_tuple, series)
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            manifest_bytes = zf.read("manifest.json")
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except Exception as exc:
+        return False, f"{tag}: {asset_name} has invalid or missing manifest.json: {exc}"
+    if not isinstance(manifest, dict):
+        return False, f"{tag}: {asset_name} manifest.json root must be an object"
+    actual_format = manifest.get("format")
+    if type(actual_format) is not int or actual_format != expected_format:
+        return (
+            False,
+            f"{tag}: {asset_name} manifest.format={actual_format!r} does not match series {series_id} format {expected_format}",
+        )
+    actual_version = manifest.get("version")
+    if actual_version != version_str:
+        return (
+            False,
+            f"{tag}: {asset_name} manifest.version={actual_version!r} does not match {version_str!r}",
         )
     return True, ""
 
@@ -241,8 +278,9 @@ def complete(repo, release):
 
     desktop_info = parse_desktop_tag(tag)
     if desktop_info is not None:
-        if "update.json" not in listed or "update.json" not in files:
-            return False
+        for req in DESKTOP_REQUIRED_ASSETS:
+            if req not in listed or req not in files:
+                return False
         ok, _ = validate_desktop_update_json(tag, download(repo, files["update.json"]))
         if not ok:
             return False
@@ -258,5 +296,10 @@ def complete(repo, release):
             body = release.get("body") or ""
             if CORE_GATE_MARKER not in body.splitlines():
                 return False
+            for base in CORE_SIGNED_TARGETS:
+                zip_name = f"{base}-{version_str}.core.zip"
+                ok, _ = validate_core_payload_zip(tag, zip_name, download(repo, files[zip_name]))
+                if not ok:
+                    return False
 
     return all(name in files and digest(repo, files[name]) == value for name, value in listed.items())
