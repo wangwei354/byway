@@ -7,7 +7,7 @@ Tags are core-v<version>, desktop-v<version> and android-v<version>, where the v
 Series selection is unified through releases.CORE_SERIES / releases.DESKTOP_SERIES:
   - desktop s1 reads core-latest/version.txt (format 1)
   - desktop s2 reads core-latest/version-s2.txt (format 2)
-  - android reads its own explicit core feed (independent of desktop series)
+  - android builds in the latest core, core-latest/version-s2.txt (independent of desktop series)
 """
 
 import json
@@ -31,7 +31,7 @@ DESKTOP = [
 ]
 ANDROID = [{"runner": "ubuntu-latest", "target": "android-arm64"}]
 CORE_FEED_URL = "https://github.com/{repo}/releases/download/core-latest/{feed_file}"
-ANDROID_CORE_FEED = "version.txt"
+ANDROID_CORE_FEED = "version-s2.txt"
 
 
 def parse_core_version_tuple(version_text):

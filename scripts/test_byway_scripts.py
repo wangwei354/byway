@@ -760,7 +760,7 @@ class TestStage2SeriesPipeline(unittest.TestCase):
         self.assertEqual(p_s2["core_version"], "v26.1111.25")
 
         p_android = plan.plan_release("android-v26.1126.15", "o/r", "false", fetch_fn=lambda _r, f: feeds[f])
-        self.assertEqual(p_android["core_version"], "v26.1111.24")
+        self.assertEqual(p_android["core_version"], "v26.1111.25")
 
         # Mismatched core feed version for s2 desktop fails immediately
         with self.assertRaises(SystemExit):
