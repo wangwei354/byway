@@ -33,7 +33,7 @@ CORE_SERIES = (
 # Ordered desktop series:
 # (series_id, min_version, active, payload_format, feed_update, feed_version, feed_linux_script).
 DESKTOP_SERIES = (
-    ("s1", (0, 0, 0), True, 1, "update.json", "version.txt", "byway-desktop-install-linux.sh"),
+    ("s1", (0, 0, 0), False, 1, "update.json", "version.txt", "byway-desktop-install-linux.sh"),
     ("s2", DESKTOP_S2_MIN, True, 2, "update-s2.json", "version-s2.txt", "byway-desktop-install-linux-s2.sh"),
 )
 
